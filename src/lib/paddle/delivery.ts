@@ -1,7 +1,7 @@
 import { resolve4 } from "node:dns/promises";
 import { request } from "node:https";
 import { BlockList, isIPv4 } from "node:net";
-import { callback } from "./protocol";
+import { callback, signingKey } from "./protocol";
 import { unseal, validUrl, type Client, type Order, type Urls } from "./core";
 const blocked = new BlockList();
 for (const cidr of [
@@ -27,6 +27,7 @@ for (const cidr of [
 }
 export const routable = (ip: string) => isIPv4(ip) && !blocked.check(ip);
 export function destinations(o: Order, c: Client) {
+  signingKey(c); // Recheck the current selling scope before returning or notifying.
   const urls = unseal<Urls>("urls:" + o.client + ":" + o.client_order, o.urls);
   if (
     !c.active ||
@@ -48,10 +49,7 @@ export async function send(o: Order, c: Client): Promise<string> {
     ]);
     if (!addresses.length || !addresses.every(routable))
       return "Blocked DNS destination";
-    const { body, headers } = callback(
-      o,
-      unseal<string>("client:" + c.id, c.secret),
-    );
+    const { body, headers } = callback(o, signingKey(c));
     // Connect to the verified address directly. SNI and certificate validation use the registered host.
     return await new Promise<string>((resolve, reject) => {
       const req = request(

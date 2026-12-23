@@ -12,7 +12,7 @@ const nextConfig: NextConfig = {
               type: "query",
               key: "rest_route",
               value:
-                "/paddle-remote/v1/(?<operation>health|order|webhook|connect)",
+                "/paddle-remote/v1/(?<operation>health|order|webhook|confirm)",
             },
           ],
           destination: "/wp-json/paddle-remote/v1/:operation",

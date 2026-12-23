@@ -1,4 +1,3 @@
-import { softwareTaxes } from "@/lib/paddle/connect";
 import Link from "next/link";
 import { redirect, notFound } from "next/navigation";
 import { getAdminSession } from "@/lib/admin-auth";
@@ -363,187 +362,26 @@ async function Detail({
     </>
   );
 }
-async function Clients({
-  token,
-  revision,
-}: {
-  token: string;
-  revision: number;
-}) {
+async function Clients({ token }: { token: string }) {
   const list = await sql<
-    (Client & { site_url: string | null; registered: string | null })[]
-  >`select c.id,c.name,c.origin,c.callback,c.category,c.descriptions,c.active,c.revision,c.connected,
-    k.site_url,k.consumed_at as registered from ixp.clients c
-    left join ixp.connection_keys k on k.client_id=c.id order by c.name`;
-  const pending =
-    await sql`select id,origin,expires_at,category from ixp.connection_keys
-    where revoked_at is null and consumed_at is null and expires_at>now() order by expires_at`;
-  function edit(c: Client) {
-    return (
-      <Form action="client" token={token}>
-        <input type="hidden" name="config" value={revision} />
-        <input type="hidden" name="revision" value={c.revision} />
-        <div className="grid gap-4 sm:grid-cols-2">
-          <label>
-            Client name
-            <input name="name" required defaultValue={c?.name} />
-          </label>
-          <label>
-            Client ID
-            <input name="id" readOnly required defaultValue={c?.id} />
-          </label>
-          <label>
-            HTTPS origin
-            <input
-              type="url"
-              required
-              readOnly
-              name="origin"
-              defaultValue={c?.origin}
-              placeholder="https://shop.example.com"
-            />
-          </label>
-          <label>
-            Exact callback URL
-            <input
-              type="url"
-              name="callback"
-              required
-              defaultValue={c?.callback}
-            />
-          </label>
-          <label>
-            Approved tax category
-            <input name="category" required defaultValue={c?.category} />
-          </label>
-          <label>
-            Rotate shared secret (optional)
-            <input
-              name="secret"
-
-              type="password"
-              autoComplete="new-password"
-              minLength={32}
-              placeholder="Blank keeps current secret"
-            />
-          </label>
-        </div>
-        <label>
-          Approved InvoiceX descriptions, one exact description per line
-          <textarea
-            required
-            rows={3}
-            defaultValue={c?.descriptions.join("\n")}
-            name="descriptions"
-          />
-        </label>
-        <label>
-          <input type="checkbox" required name="approved" value="yes" /> I
-          confirm Paddle authorizes this store, these InvoiceX purchases and the
-          tax category.
-        </label>
-        <label>
-          <input
-            type="checkbox"
-            name="active"
-            value="yes"
-            defaultChecked={c?.active}
-          />{" "}
-          Active
-        </label>
-        <button>Save client</button>
-      </Form>
-    );
-  }
+    Client[]
+  >`select id,name,origin,callback,category,active,revision,connected from ixp.clients order by name`;
   return (
     <>
       <section className={panel}>
-        <h2>Authorize a website</h2>
-        <p className="mb-5 text-slate-600">
-          Approve the website and InvoiceX product first. The store enters only
-          the Payment Server URL and Secure Connection Key.
+        <h2>Authorized clients</h2>
+        <p>
+          Approved websites appear automatically after their first signed
+          request. Use the payment server URL and the common shared secret in
+          WooCommerce.
         </p>
-        <Form token={token} action="issue">
-          <input type="hidden" name="config" value={revision} />
-          <div className="grid gap-4 sm:grid-cols-2">
-            <label>
-              Authorized HTTPS origin
-              <input
-                required
-                type="url"
-                name="origin"
-                placeholder="https://shop.example.com"
-                maxLength={260}
-              />
-            </label>
-            <label>
-              Approved Paddle tax category
-              <select name="category" required defaultValue="">
-                <option value="" disabled>
-                  Choose approved category
-                </option>
-                {softwareTaxes.map((x) => (
-                  <option value={x} key={x}>
-                    {x}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-          <label>
-            Approved InvoiceX descriptions, one exact description per line
-            <textarea name="descriptions" required rows={3} />
-          </label>
-          <label>
-            <input name="approved" type="checkbox" required value="yes" /> I
-            confirm Paddle authorizes this website, these InvoiceX purchases and
-            the selected tax category.
-          </label>
-          <div className="flex flex-wrap items-center gap-3">
-            <button>Generate Secure Connection Key</button>
-            <span className="text-slate-600">
-              Single use · 15 minutes · Replaces any pending key for this
-              website
-            </span>
-          </div>
-        </Form>
-      </section>
-      {!!pending.length && (
-        <section className={panel}>
-          <h2>Pending connections</h2>
-          {pending.map((k) => (
-            <div
-              key={k.id}
-              className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 py-3"
-            >
-              <div>
-                <strong className="break-all">{k.origin}</strong>
-                <p>
-                  {k.category} · Expires {when(k.expires_at)} UTC
-                </p>
-              </div>
-              <Form token={token} action="revoke">
-                <input type="hidden" name="invite" value={k.id} />
-                <button>Revoke key</button>
-              </Form>
-            </div>
-          ))}
-        </section>
-      )}
-      <section className={panel}>
-        <div className="flex justify-between gap-2">
-          <h2>Authorized clients</h2>
-          <a href={path + "?tab=clients"}>Refresh list</a>
-        </div>
-        {!list.length && (
-          <p>Connected stores will appear here after they redeem a key.</p>
-        )}
+        <a href={path + "?tab=clients"}>Refresh list</a>
         {list.map((c) => (
           <article key={c.id} className="border-t border-slate-200 py-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <strong className="text-base">{c.name}</strong>
-                <p className="break-all">{c.site_url || c.origin}</p>
+                <p className="break-all">{c.origin}</p>
               </div>
               <span
                 className={
@@ -572,14 +410,6 @@ async function Clients({
                 <dd>{c.callback}</dd>
               </div>
               <div>
-                <dt>Registration date</dt>
-                <dd>
-                  {c.registered
-                    ? when(c.registered)
-                    : "Existing client · Date unavailable"}
-                </dd>
-              </div>
-              <div>
                 <dt>Last successful health check</dt>
                 <dd>{when(c.connected)}</dd>
               </div>
@@ -601,10 +431,6 @@ async function Clients({
               </Form>
               <Link href={path + "?client=" + c.id}>View orders</Link>
             </div>
-            <details className="mt-4">
-              <summary className="mb-4 cursor-pointer">Edit client</summary>
-              {edit(c)}
-            </details>
           </article>
         ))}
       </section>
@@ -657,7 +483,7 @@ export default async function Dashboard({
         </p>
       )}
       {q.tab === "clients" ? (
-        <Clients token={token} revision={cfg.revision} />
+        <Clients token={token} />
       ) : q.tab === "settings" ? (
         <section className={panel + " space-y-5 wrap-anywhere"}>
           <h2>Paddle settings</h2>

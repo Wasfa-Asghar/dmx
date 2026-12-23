@@ -11,6 +11,7 @@ import {
   json,
   tid,
   limited,
+  requireSale,
   type Settings,
   type Client,
   type Order,
@@ -30,6 +31,7 @@ async function create(
   p: ReturnType<typeof parseOrder>,
 ) {
   const { amount, currency, items, urls, fingerprint, order_id } = p;
+  await requireSale(cfg.mode, c.id, order_id, amount, currency);
   const { o, fresh } = await sql.begin(async (q) => {
     const [ready] =
       await q`select singleton from ixp.settings where revision=${cfg.revision} for share`;

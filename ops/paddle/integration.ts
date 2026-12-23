@@ -1,6 +1,6 @@
 // Run only against a new, disposable local database, without production environment variables.
 import assert from "node:assert/strict";
-import { randomBytes, createHmac } from "node:crypto";
+import { randomBytes, createHmac, createHash } from "node:crypto";
 import postgres from "postgres";
 import {
   pay,
@@ -221,6 +221,142 @@ async function main() {
       revision: "0",
       config: "1",
     });
+  if (process.argv.includes("--shared")) {
+    const shared = randomBytes(32).toString("hex");
+    const other = "https://other.example.com";
+    const sharedId = (o: string) =>
+      "ixs_" + createHash("sha256").update(o).digest("hex").slice(0, 40);
+    const id = sharedId(origin);
+    const sharedOrder = (o: string) => ({
+      origin: o,
+      product: "InvoiceX",
+      quantity: 3,
+      amount: 1001,
+      currency: "USD",
+      order_id: "12",
+      return_url: o + "/thanks",
+      cancel_url: o + "/cancel",
+      callback_url: o + "/?rest_route=/invoicex/v1/paid",
+    });
+    const body = sharedOrder(origin);
+    const send = (d: object, op = "order", key = shared, n?: string) =>
+      post(d, op, id, key, n);
+    mock();
+    assert.equal((await send(body)).status, 503);
+    Object.assign(process.env, {
+      PADDLE_REMOTE_SHARED_SECRET: shared,
+      PADDLE_REMOTE_ORIGINS: origin + "," + other,
+      PADDLE_REMOTE_TAX_CATEGORY: "saas",
+      PADDLE_REMOTE_DESCRIPTION: order.items[0].description,
+    });
+    assert.equal((await send(body, "connect")).status, 404);
+    assert.equal((await send(body, "order", second)).status, 403);
+    const bad = "https://unauthorized.example.com";
+    assert.equal(
+      (await post(sharedOrder(bad), "order", sharedId(bad), shared)).status,
+      403,
+    );
+    assert.equal((await send({ ...body, product: "Other" })).status, 400);
+    assert.equal(
+      (await send({ ...body, callback_url: origin + "/elsewhere" })).status,
+      403,
+    );
+    assert.equal((await sql`select * from ixp.clients`).length, 0);
+    const nonce = gen().slice(0, 32);
+    const race = await Promise.all(
+      [1, 2].map(() => send({ origin }, "health", shared, nonce)),
+    );
+    assert.deepEqual(race.map((r) => r.status).sort(), [200, 409]);
+    assert.equal(
+      (await send({ ...body, return_url: other + "/success" })).status,
+      403,
+    );
+    assert.equal(
+      (await send({ ...body, cancel_url: origin + "@evil.example.com/" }))
+        .status,
+      403,
+    );
+    const a = await ok(send(body));
+    assert.equal(a.remote_order_id, 1001);
+    const t = a.transaction_id;
+    assert.equal((await ok(send(body))).transaction_id, t);
+    assert.equal((await send({ ...body, amount: 1200 })).status, 409);
+    assert.equal(creates, 1);
+    const b = await ok(
+      post(
+        { ...sharedOrder(other), currency: "EUR" },
+        "order",
+        sharedId(other),
+        shared,
+      ),
+    );
+    assert.equal(b.remote_order_id, 1002);
+    assert.equal((await get(b.transaction_id)).currency, "EUR");
+    assert.equal((await get(t)).items[0].price.product.tax_category, "saas");
+    const request = {
+      origin,
+      order_id: "12",
+      remote_order_id: 1001,
+      transaction_id: t,
+      amount: 1001,
+      currency: "USD",
+      status: "completed",
+    };
+    assert.equal((await send(request, "confirm")).status, 409);
+    complete(t);
+    await ok(hook(t));
+    await ok(hook(t));
+    let count = 0;
+    await run(async (o, c) => {
+      const packet = callback(o, shared);
+      assert.equal(
+        packet.headers["X-PRP-Signature"],
+        hmac(
+          shared,
+          ["callback", id, packet.headers["X-PRP-Time"], packet.body].join(
+            "\n",
+          ),
+        ),
+      );
+      assert.deepEqual({ origin, ...JSON.parse(packet.body) }, request);
+      assert.equal((await ok(send(request, "confirm"))).verified, true);
+      assert.equal(
+        (await send({ ...request, amount: 1 }, "confirm")).status,
+        409,
+      );
+      assert.equal(
+        (
+          await post(
+            { ...request, origin: other },
+            "confirm",
+            sharedId(other),
+            shared,
+          )
+        ).status,
+        409,
+      );
+      count++;
+      return "Delivered";
+    });
+    assert.equal(count, 1);
+    const success = await go(
+      new Request(site + "/api/paddle/return?_ptxn=" + t),
+    );
+    assert.equal(success.headers.get("location"), body.return_url);
+    process.env.PADDLE_REMOTE_ORIGINS = other;
+    assert.equal((await send(request, "confirm")).status, 403);
+    await assert.rejects(lookup(t));
+    process.env.PADDLE_REMOTE_ORIGINS = origin;
+    await sql`update ixp.clients set active=false where id=${id}`;
+    assert.equal((await send(body)).status, 403);
+    assert(
+      !JSON.stringify(await sql`select * from ixp.clients`).includes(shared),
+    );
+    console.log(
+      "PASS shared secret, scope, HMAC, nonce race, callbacks, verified receipts, multi-site order deduplication, redirect and disabled stores",
+    );
+    return;
+  }
   await saveClient(client("a", secret));
   await saveClient(client("b", second));
   await assert.rejects(saveClient(client("c", secret)));

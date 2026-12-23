@@ -1,3 +1,4 @@
+import { connect } from "./connect";
 import {
   sql,
   check,
@@ -152,6 +153,7 @@ async function receive(r: Request, b: Buffer, cfg: Settings) {
 export async function handle(r: Request, op: string) {
   try {
     secure(r);
+    if (op === "connect") return await connect(r);
     check(
       ["health", "order", "webhook"].includes(op),
       "rest_no_route",

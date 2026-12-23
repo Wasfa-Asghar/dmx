@@ -227,7 +227,12 @@ async function main() {
     const sharedId = (o: string) =>
       "ixs_" + createHash("sha256").update(o).digest("hex").slice(0, 40);
     const id = sharedId(origin);
+    const proof = randomBytes(32).toString("hex"),
+      otherProof = randomBytes(32).toString("hex");
+    const fingerprint = (value: string) =>
+      createHash("sha256").update(value).digest("hex");
     const sharedOrder = (o: string) => ({
+      installation: o === origin ? proof : otherProof,
       origin: o,
       product: "InvoiceX",
       quantity: 3,
@@ -245,11 +250,37 @@ async function main() {
     assert.equal((await send(body)).status, 503);
     Object.assign(process.env, {
       PADDLE_REMOTE_SHARED_SECRET: shared,
-      PADDLE_REMOTE_ORIGINS: origin + "," + other,
+
       PADDLE_REMOTE_TAX_CATEGORY: "saas",
       PADDLE_REMOTE_DESCRIPTION: order.items[0].description,
     });
+    delete process.env.PADDLE_REMOTE_ORIGINS;
     assert.equal((await send(body, "connect")).status, 404);
+    const health = { origin, installation: proof };
+    assert.equal((await send(health, "health", second)).status, 403);
+    for (const origin of [
+      "http://wrong.example.com",
+      "https://127.0.0.1",
+      "https://example.com/path",
+      "https://a.internal",
+      "https://a.local",
+      "https://a.example.com:1234",
+      "https://a.example.com/",
+    ]) {
+      assert.equal(
+        (
+          await post(
+            { origin, installation: proof },
+            "health",
+            sharedId(origin),
+            shared,
+          )
+        ).status,
+        403,
+      );
+    }
+    assert.equal((await send(body)).status, 403);
+    assert.equal((await send({ origin }, "health")).status, 403);
     assert.equal((await send(body, "order", second)).status, 403);
     const bad = "https://unauthorized.example.com";
     assert.equal(
@@ -264,9 +295,62 @@ async function main() {
     assert.equal((await sql`select * from ixp.clients`).length, 0);
     const nonce = gen().slice(0, 32);
     const race = await Promise.all(
-      [1, 2].map(() => send({ origin }, "health", shared, nonce)),
+      [1, 2].map(() => send(health, "health", shared, nonce)),
     );
     assert.deepEqual(race.map((r) => r.status).sort(), [200, 409]);
+    const pending = await ok(send(health, "health"));
+    assert.equal(pending.approval, "pending");
+    assert.equal(pending.payments_available, false);
+    assert.equal((await send(body)).status, 403);
+    assert.equal(
+      (await send({ ...body, status: "completed" }, "confirm")).status,
+      403,
+    );
+    assert.equal(creates, 0);
+    const records = await sql`select * from ixp.clients`;
+    assert.equal(records.length, 1);
+    assert.equal(records[0].active, false);
+    assert(!JSON.stringify(records).includes(proof));
+    assert.equal(
+      (
+        await ok(
+          post(
+            { origin: other, installation: otherProof },
+            "health",
+            sharedId(other),
+            shared,
+          ),
+        )
+      ).approval,
+      "pending",
+    );
+    // The HTTPS verification and CSRF-protected action are tested by the HTTP suite.
+    const approve = async (
+      store: string,
+      pin: string,
+    ) => sql`update ixp.clients set active=true,revision=revision+1,secret='shared-v2',secret_tag=${fingerprint(pin)}
+      where id=${sharedId(store)} and secret='shared-pending' and not active returning id`;
+    assert.equal((await approve(origin, proof)).length, 1);
+    assert.equal((await approve(origin, proof)).length, 0);
+    assert.equal(
+      (await send({ ...body, installation: otherProof })).status,
+      403,
+    );
+    assert.equal(
+      (await send({ ...body, installation: fingerprint(proof) })).status,
+      403,
+    );
+    const connected = await ok(send(health, "health"));
+    assert.equal(connected.approval, "approved");
+    assert.equal(connected.payments_available, true);
+    assert.equal(
+      (await post(sharedOrder(other), "order", sharedId(other), shared)).status,
+      403,
+    );
+    assert.equal((await approve(other, otherProof)).length, 1);
+    console.log(
+      "PASS automatic submission, admin-only activation, domain proof, pending order block, separate shops",
+    );
     assert.equal(
       (await send({ ...body, return_url: other + "/success" })).status,
       403,
@@ -295,6 +379,7 @@ async function main() {
     assert.equal((await get(t)).items[0].price.product.tax_category, "saas");
     const request = {
       origin,
+      installation: proof,
       order_id: "12",
       remote_order_id: 1001,
       transaction_id: t,
@@ -318,7 +403,10 @@ async function main() {
           ),
         ),
       );
-      assert.deepEqual({ origin, ...JSON.parse(packet.body) }, request);
+      assert.deepEqual(
+        { origin, installation: proof, ...JSON.parse(packet.body) },
+        request,
+      );
       assert.equal((await ok(send(request, "confirm"))).verified, true);
       assert.equal(
         (await send({ ...request, amount: 1 }, "confirm")).status,
@@ -327,7 +415,7 @@ async function main() {
       assert.equal(
         (
           await post(
-            { ...request, origin: other },
+            { ...request, origin: other, installation: otherProof },
             "confirm",
             sharedId(other),
             shared,
@@ -343,12 +431,28 @@ async function main() {
       new Request(site + "/api/paddle/return?_ptxn=" + t),
     );
     assert.equal(success.headers.get("location"), body.return_url);
-    process.env.PADDLE_REMOTE_ORIGINS = other;
+    await sql`update ixp.clients set active=false,revision=revision+1 where id=${id}`;
     assert.equal((await send(request, "confirm")).status, 403);
-    await assert.rejects(lookup(t));
-    process.env.PADDLE_REMOTE_ORIGINS = origin;
-    await sql`update ixp.clients set active=false where id=${id}`;
+    assert.equal((await send(health, "health")).status, 403);
     assert.equal((await send(body)).status, 403);
+    assert.equal(await lookup(t), null);
+    assert.equal(
+      (await sql`select active from ixp.clients where id=${id}`)[0].active,
+      false,
+    );
+    const old = "https://legacy.example.com",
+      oldID = sharedId(old);
+    await sql`insert into ixp.clients(id,name,origin,callback,category,descriptions,secret,secret_tag,active)
+      values(${oldID},'legacy',${old},${old + "/?rest_route=/invoicex/v1/paid"},'saas','["InvoiceX"]','shared-v1','legacy',true)`;
+    assert.equal(
+      (await post({ origin: old }, "health", oldID, shared)).status,
+      403,
+    );
+    process.env.PADDLE_REMOTE_ORIGINS = old;
+    assert.equal(
+      (await post({ origin: old }, "health", oldID, shared)).status,
+      200,
+    );
     assert(
       !JSON.stringify(await sql`select * from ixp.clients`).includes(shared),
     );

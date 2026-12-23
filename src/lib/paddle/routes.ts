@@ -1,4 +1,3 @@
-import { connect } from "./connect";
 import {
   sql,
   check,
@@ -17,7 +16,7 @@ import {
   type Client,
   type Order,
 } from "./core";
-import { authenticate, parseOrder, verifyWebhook } from "./protocol";
+import { authenticate, confirmed, parseOrder, verifyWebhook } from "./protocol";
 import {
   api,
   checkoutUrl,
@@ -153,9 +152,8 @@ async function receive(r: Request, b: Buffer, cfg: Settings) {
 export async function handle(r: Request, op: string) {
   try {
     secure(r);
-    if (op === "connect") return await connect(r);
     check(
-      ["health", "order", "webhook"].includes(op),
+      ["health", "order", "webhook", "confirm"].includes(op),
       "rest_no_route",
       "Unknown route.",
       404,
@@ -172,6 +170,7 @@ export async function handle(r: Request, op: string) {
     }
     const { c, d } = await authenticate(r, op, raw),
       cfg = await settings();
+    if (op === "confirm") return json(await confirmed(c, d, cfg.mode));
     if (op === "health") {
       await testConnection(cfg);
       await sql`update ixp.clients set connected=now() where id=${c.id} and revision=${c.revision}`;

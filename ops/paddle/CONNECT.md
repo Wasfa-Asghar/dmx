@@ -1,23 +1,24 @@
-# InvoiceX Paddle · Shared secret API v1
+# InvoiceX Paddle · Shared secret API · Client 1.1.0
 
 This replaces registration and per-site connection keys for new stores. The WordPress plugin runs on a WooCommerce store only. InvoiceX hosts the existing checkout, webhook and worker.
 
 ## Setup
 
-**Store owner** — Install the InvoiceX Paddle ZIP in WordPress, activate it, then open WooCommerce → Settings → Payments → InvoiceX Paddle. The server URL is fixed to https://invoicex.store. Enter the common shared secret and save to check connectivity. Keep the payment method disabled until sales are separately authorized. A blank password keeps the encrypted value. Re-enter it if WordPress authentication salts change.
+**Store owner** — Install the InvoiceX Paddle ZIP in WordPress, activate it, then open WooCommerce → Settings → Payments → InvoiceX Paddle. The server URL is fixed to https://invoicex.store. Enter the shared secret and save. The plugin submits the website automatically. Keep the gateway option selected for automatic availability. The server independently requires approval and live payment authorization. A blank password keeps the encrypted value. Re-enter it if WordPress authentication salts change.
 
 The supplied client requires PHP 8.1+, OpenSSL, WooCommerce, HTTPS at the site root and MySQL or MariaDB advisory locks. It accepts one line of a genuine simple virtual product whose name and SKU are both exactly InvoiceX. Quantity can exceed one. It rejects mixed products, fees and shipping. Do not rename unrelated products. A different legitimate catalog mapping requires adapting the client's eligibility check.
 
-**InvoiceX operator** — Set these server-only variables in the intended Vercel environment. Use different test values and a separate database for Preview. Redeploy after changes. Leave all existing Paddle credentials, encryption keys, webhook, default payment link, jobs and payment gates unchanged. No migration is required for this update.
+**InvoiceX operator** — Open [Authorized clients](https://invoicex.store/admin/paddle?tab=clients) and refresh the list. Confirm the exact HTTPS domain belongs to the intended operator and that the sale of InvoiceX through this store is authorized. Click **Approve website**. InvoiceX contacts the store to verify the plugin. Only successful verification activates the store. This approval does not grant Paddle authorization or unlock sales. The plugin checks approval on demand and caches results for up to one minute. The server refuses orders from a disabled store immediately. An existing authorized client retains its ID and order history.
+
+Set these server-only variables in the intended Vercel environment. Use different test values and a separate database for Preview. Redeploy after changes. Leave all existing Paddle credentials, encryption keys, webhook, default payment link, jobs and payment gates unchanged. No migration is required for this update.
 
 | Variable | Value |
 | --- | --- |
 | PADDLE_REMOTE_SHARED_SECRET | 32 random bytes as 64 lowercase hexadecimal characters. Generate privately with `openssl rand -hex 32`. Use the literal text as the HMAC key. |
-| PADDLE_REMOTE_ORIGINS | Comma-separated approved HTTPS origins, e.g. `https://shop.example.com,https://shop2.example.com`. Lowercase, no path, slash, wildcard, port or credentials. |
 | PADDLE_REMOTE_DESCRIPTION | Accurate, Paddle-approved InvoiceX description shared by the authorized websites |
 | PADDLE_REMOTE_TAX_CATEGORY | Approved software category, either `standard` or `saas`. Confirm the correct one with the account owner. |
 
-Only share the common secret privately with mutually trusted operators. A holder can sign requests for any approved origin. The signature does not establish individual store identity. An unauthorized website cannot be a callback or return target. The client must independently verify each payment with InvoiceX over HTTPS. If one store loses the secret, rotate it on the server and every store. Removing an origin prevents new requests, redirects and retries for it, so reconcile pending orders before offboarding. Existing clients using earlier individual credentials continue on their existing protocol. A store already using an older ID cannot create a second shared identity.
+Only share the common secret privately with mutually trusted operators. The common signature alone cannot establish the store identity. New stores must also supply their verified installation proof. An unauthorized website cannot be a callback or return target. The client must independently verify each payment with InvoiceX over HTTPS. If one store loses the secret, rotate it on the server and every store. Use Disable client to revoke a website. Reconcile pending orders before offboarding. Enabling it again verifies the current installation. Keep PADDLE_REMOTE_ORIGINS only for existing shared-v1 stores that already used that setting. New approval requests need no environment changes. Existing clients using earlier individual credentials continue on their existing protocol. A store already using an older ID cannot create a second shared identity.
 
 ## Signed requests from WooCommerce
 
@@ -29,7 +30,7 @@ Use HTTPS POST, UTF-8 JSON, no redirects. Do not put keys in URLs. The path suff
 | order | `https://invoicex.store/?rest_route=/paddle-remote/v1/order` |
 | confirm | `https://invoicex.store/?rest_route=/paddle-remote/v1/confirm` |
 
-The plugin derives a stable identifier automatically. No registration call is made. All hexadecimal values are lowercase. Use the exact JSON bytes sent on the wire. Each separator below is one LF byte. There is no trailing LF after the raw body.
+The plugin derives a stable identifier automatically. The signed health call submits a new website. The plugin includes origin and installation in every signed request body. It generates a 32-byte random seed once, stores it privately as lowercase hex and uses the hex text as the HMAC key. The installation field is the lowercase hex HMAC-SHA256 of `invoicex-store-v1|` followed by the canonical origin. Keep both the seed and installation private. Exclude request bodies from logging. All hexadecimal values are lowercase. Use the exact JSON bytes sent on the wire. Each separator below is one LF byte. There is no trailing LF after the raw body.
 
 ```php
 $id = 'ixs_' . substr(hash('sha256', $origin), 0, 40);
@@ -49,13 +50,20 @@ $signature = hash_hmac('sha256', implode("\n", [$operation, $id, $time, $nonce, 
 
 ### Health
 
-Send `{"origin":"https://shop.example.com"}`. Success is HTTP 200 with `{"ok":true,"mode":"live"}` or sandbox mode. This is required before Live checkout. A successful test does not enable payments.
+Send the origin and installation only. A new store receives HTTP 200 with `{"ok":true,"mode":"live","approval":"pending","payments_available":false}`. Pending stores cannot order or confirm. Duplicate submissions reuse the existing record. Disabled stores cannot reinstate themselves. After approval, health returns approval set to approved and a boolean payments_available. It may remain false while sales are locked. The order handler always checks the exact payment gate.
+
+### Approval verification
+
+The authenticated superadmin action sends HTTPS POST to the canonical origin at `/?rest_route=/invoicex/v1/verify`. It uses a validated public IPv4 address with TLS host verification and no redirects. The body contains origin and a 32-byte random challenge nonce encoded as hex. X-PRP-Time contains Unix seconds. The signature header X-PRP-Signature contains hex HMAC-SHA256 over verify, time and the raw body joined with LF bytes. Reject invalid signatures, mismatched origins or timestamps outside 300 seconds.
+
+Return HTTP 200 with JSON fields pin and signature. The pin is the SHA-256 hex digest of the installation string. The response signature is hex HMAC-SHA256 over verified, origin, nonce and pin joined with LF. Both signatures use the common secret. The server stores only the verified digest. An invalid or unreachable verification response leaves the website inactive. Avoid a redirect at the verification URL.
 
 ### Order
 
 ```json
 {
   "origin": "https://shop.example.com",
+  "installation": "REPLACE_WITH_PRIVATE_64_HEX_INSTALLATION_VALUE",
   "order_id": "4321",
   "amount": 1299,
   "currency": "USD",
@@ -91,7 +99,7 @@ $valid = hash_equals($expected, $receivedSignature);
 ```
 
 1. Validate the expected store ID and timestamp within 300 seconds, then check the signature over the untouched bytes. Lock the local order and match the gateway, original ID, both saved references, amount, currency and completed status.
-2. Send the six callback fields plus the store's own origin to **confirm** with a new signed request. Use the fixed InvoiceX URL, TLS verification and no redirects. Only HTTP 200 with `{"ok":true,"verified":true}` authorizes first fulfillment. Any other result leaves the order unpaid.
+2. Send the six callback fields plus the store's own origin and installation to **confirm** with a new signed request. Use the fixed InvoiceX URL, TLS verification and no redirects. Only HTTP 200 with `{"ok":true,"verified":true}` authorizes first fulfillment. Any other result leaves the order unpaid.
 3. Call WooCommerce payment_complete once with the matching transaction ID. Return HTTP 200 with `{"ok":true}` only after durable success. For the same already-paid transaction return the same acknowledgment without fulfilling again. Reject conflicts.
 4. Timeouts, redirects, non-200 replies and invalid acknowledgments are retried with backoff. InvoiceX releases the customer to return_url only after confirmed delivery. Keep callback processing under the nine-second delivery deadline.
 
@@ -99,4 +107,5 @@ $valid = hash_equals($expected, $receivedSignature);
 
 Errors use `{"code":"replay","message":"Duplicate request.","data":{"status":409}}`. HTTP 400 indicates bad input, 403 invalid authentication, scope or URLs, 404 unavailable route or reference, 409 replay, conflicting state or unverified receipt, 429 rate limiting and 502/503 upstream problems, configuration or a payment lock. Re-sign retries, back off, and reconcile ambiguous outcomes. Never log request bodies, order keys, signatures or credentials.
 
-Run `node --import tsx ops/paddle/integration.ts --shared` on a fresh disposable local PostgreSQL database named ix_test. Repeat the suite without arguments and with --live-fixture on separate fresh databases. These use simulated Paddle responses. Test on the actual approved store before separately authorizing customer payments. Roll back the application to the prior release only after pausing the shared plugin and reconciling open orders. Preserve all payment records and credentials.
+Run `node --import tsx ops/paddle/integration.ts --shared` on a fresh disposable local PostgreSQL database named ix_test. Repeat the suite without arguments and with --live-fixture on separate fresh databases. These use simulated Paddle responses. Test on the actual approved store before separately authorizing customer payments. The prior release does not understand newly approved stores. Before rollback, pause the gateway and reconcile shared orders. Preserve the database and deploy the matching approval code again before resuming.
+

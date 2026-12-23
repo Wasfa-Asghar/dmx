@@ -1,3 +1,4 @@
+import { softwareTaxes } from "@/lib/paddle/connect";
 import Link from "next/link";
 import { redirect, notFound } from "next/navigation";
 import { getAdminSession } from "@/lib/admin-auth";
@@ -370,13 +371,18 @@ async function Clients({
   revision: number;
 }) {
   const list = await sql<
-    Client[]
-  >`select id,name,origin,callback,category,descriptions,active,revision,connected from ixp.clients order by name`;
-  function edit(c?: Client) {
+    (Client & { site_url: string | null; registered: string | null })[]
+  >`select c.id,c.name,c.origin,c.callback,c.category,c.descriptions,c.active,c.revision,c.connected,
+    k.site_url,k.consumed_at as registered from ixp.clients c
+    left join ixp.connection_keys k on k.client_id=c.id order by c.name`;
+  const pending =
+    await sql`select id,origin,expires_at,category from ixp.connection_keys
+    where revoked_at is null and consumed_at is null and expires_at>now() order by expires_at`;
+  function edit(c: Client) {
     return (
       <Form action="client" token={token}>
         <input type="hidden" name="config" value={revision} />
-        <input type="hidden" name="revision" value={c?.revision || 0} />
+        <input type="hidden" name="revision" value={c.revision} />
         <div className="grid gap-4 sm:grid-cols-2">
           <label>
             Client name
@@ -384,14 +390,14 @@ async function Clients({
           </label>
           <label>
             Client ID
-            <input name="id" readOnly={!!c} required defaultValue={c?.id} />
+            <input name="id" readOnly required defaultValue={c?.id} />
           </label>
           <label>
             HTTPS origin
             <input
               type="url"
               required
-              readOnly={!!c}
+              readOnly
               name="origin"
               defaultValue={c?.origin}
               placeholder="https://shop.example.com"
@@ -411,16 +417,14 @@ async function Clients({
             <input name="category" required defaultValue={c?.category} />
           </label>
           <label>
-            {c ? "Rotate shared secret" : "Shared secret"}
+            Rotate shared secret (optional)
             <input
               name="secret"
-              required={!c}
+
               type="password"
               autoComplete="new-password"
               minLength={32}
-              placeholder={
-                c ? "Blank keeps current secret" : "32+ random characters"
-              }
+              placeholder="Blank keeps current secret"
             />
           </label>
         </div>
@@ -454,26 +458,155 @@ async function Clients({
   return (
     <>
       <section className={panel}>
-        <h2>Authorized clients</h2>
+        <h2>Authorize a website</h2>
+        <p className="mb-5 text-slate-600">
+          Approve the website and InvoiceX product first. The store enters only
+          the Payment Server URL and Secure Connection Key.
+        </p>
+        <Form token={token} action="issue">
+          <input type="hidden" name="config" value={revision} />
+          <div className="grid gap-4 sm:grid-cols-2">
+            <label>
+              Authorized HTTPS origin
+              <input
+                required
+                type="url"
+                name="origin"
+                placeholder="https://shop.example.com"
+                maxLength={260}
+              />
+            </label>
+            <label>
+              Approved Paddle tax category
+              <select name="category" required defaultValue="">
+                <option value="" disabled>
+                  Choose approved category
+                </option>
+                {softwareTaxes.map((x) => (
+                  <option value={x} key={x}>
+                    {x}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <label>
+            Approved InvoiceX descriptions, one exact description per line
+            <textarea name="descriptions" required rows={3} />
+          </label>
+          <label>
+            <input name="approved" type="checkbox" required value="yes" /> I
+            confirm Paddle authorizes this website, these InvoiceX purchases and
+            the selected tax category.
+          </label>
+          <div className="flex flex-wrap items-center gap-3">
+            <button>Generate Secure Connection Key</button>
+            <span className="text-slate-600">
+              Single use · 15 minutes · Replaces any pending key for this
+              website
+            </span>
+          </div>
+        </Form>
+      </section>
+      {!!pending.length && (
+        <section className={panel}>
+          <h2>Pending connections</h2>
+          {pending.map((k) => (
+            <div
+              key={k.id}
+              className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 py-3"
+            >
+              <div>
+                <strong className="break-all">{k.origin}</strong>
+                <p>
+                  {k.category} · Expires {when(k.expires_at)} UTC
+                </p>
+              </div>
+              <Form token={token} action="revoke">
+                <input type="hidden" name="invite" value={k.id} />
+                <button>Revoke key</button>
+              </Form>
+            </div>
+          ))}
+        </section>
+      )}
+      <section className={panel}>
+        <div className="flex justify-between gap-2">
+          <h2>Authorized clients</h2>
+          <a href={path + "?tab=clients"}>Refresh list</a>
+        </div>
+        {!list.length && (
+          <p>Connected stores will appear here after they redeem a key.</p>
+        )}
         {list.map((c) => (
-          <div key={c.id} className="border-t border-slate-200 py-4">
-            <div className="mb-3 flex flex-wrap justify-between gap-2">
-              <strong>
-                {c.name} · {c.id} · {c.active ? "Active" : "Disabled"}
-              </strong>
-              <span>Last successful health check {when(c.connected)}</span>
+          <article key={c.id} className="border-t border-slate-200 py-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <strong className="text-base">{c.name}</strong>
+                <p className="break-all">{c.site_url || c.origin}</p>
+              </div>
+              <span
+                className={
+                  "rounded-full px-3 py-1 " +
+                  (!c.active
+                    ? "bg-slate-100"
+                    : c.connected
+                      ? "bg-teal-50 text-teal-900"
+                      : "bg-amber-50 text-amber-900")
+                }
+              >
+                {!c.active
+                  ? "Disabled"
+                  : c.connected
+                    ? "Connected"
+                    : "Awaiting health check"}
+              </span>
+            </div>
+            <dl className="my-4 grid gap-3 break-all sm:grid-cols-2">
+              <div>
+                <dt>Client ID</dt>
+                <dd className="font-mono">{c.id}</dd>
+              </div>
+              <div>
+                <dt>Callback URL</dt>
+                <dd>{c.callback}</dd>
+              </div>
+              <div>
+                <dt>Registration date</dt>
+                <dd>
+                  {c.registered
+                    ? when(c.registered)
+                    : "Existing client · Date unavailable"}
+                </dd>
+              </div>
+              <div>
+                <dt>Last successful health check</dt>
+                <dd>{when(c.connected)}</dd>
+              </div>
+              <div>
+                <dt>Approved product</dt>
+                <dd>InvoiceX · {c.category}</dd>
+              </div>
+            </dl>
+            <div className="flex flex-wrap items-center gap-5">
+              <Form token={token} action="toggle">
+                <input type="hidden" name="id" value={c.id} />
+                <input type="hidden" name="revision" value={c.revision} />
+                <input
+                  type="hidden"
+                  name="active"
+                  value={c.active ? "no" : "yes"}
+                />
+                <button>{c.active ? "Disable client" : "Enable client"}</button>
+              </Form>
               <Link href={path + "?client=" + c.id}>View orders</Link>
             </div>
-            <details>
-              <summary className="mb-4 cursor-pointer">Edit {c.origin}</summary>
+            <details className="mt-4">
+              <summary className="mb-4 cursor-pointer">Edit client</summary>
               {edit(c)}
             </details>
-          </div>
+          </article>
         ))}
-      </section>
-      <section className={panel}>
-        <h2>Add client</h2>
-        {edit()}
       </section>
     </>
   );

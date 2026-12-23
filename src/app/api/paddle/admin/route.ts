@@ -1,4 +1,4 @@
-import { setActive } from "@/lib/paddle/connect";
+import { verifyStore } from "@/lib/paddle/delivery";
 import { getAdminSession, logAdminAction } from "@/lib/admin-auth";
 import {
   bytes,
@@ -11,6 +11,7 @@ import {
   settings,
   sql,
   Fault,
+  type Client,
 } from "@/lib/paddle/core";
 import { csrf, saveConfig } from "@/lib/paddle/admin";
 import { manual } from "@/lib/paddle/worker";
@@ -39,16 +40,19 @@ export async function POST(r: Request) {
     check(equal(token, f.get("csrf") || ""), "auth", "Forbidden.", 403);
     const action = f.get("action") || "";
     check(
-      ["settings", "test", "verify", "retry", "toggle"].includes(action),
+      ["settings", "test", "verify", "retry", "toggle", "approve"].includes(
+        action,
+      ),
       "action",
       "Invalid action.",
     );
-    tab =
-      action === "toggle"
-        ? "clients"
-        : ["settings", "test"].includes(action)
-          ? "settings"
-          : "orders";
+    tab = ["approve", "toggle"].includes(action)
+      ? "clients"
+      : ["settings", "test"].includes(action)
+        ? "settings"
+        : "orders";
+    if (tab === "clients" && /^[a-z0-9_-]{1,64}$/.test(f.get("id") || ""))
+      id = f.get("id")!;
     if (tab === "orders" && /^\d{1,10}$/.test(f.get("id") || ""))
       id = f.get("id")!;
     await logAdminAction({
@@ -58,12 +62,35 @@ export async function POST(r: Request) {
       entityId: id || undefined,
     });
     if (action === "settings") await saveConfig(f);
-    else if (action === "toggle") {
-      await setActive(f);
-      message =
-        f.get("active") === "yes"
-          ? "Client enabled. Run a new store health check."
-          : "Client disabled.";
+    else if (action === "approve" || action === "toggle") {
+      const [c] = await sql<
+        Client[]
+      >`select * from ixp.clients where id=${id} and revision::text=${f.get("revision") || ""}`;
+      check(c, "client", "Store changed. Refresh the list.", 409);
+      const enable = f.get("active") === "yes";
+      const pending = c.secret === "shared-pending";
+      check(
+        (action === "approve") === pending &&
+          enable !== c.active &&
+          (enable || f.get("active") === "no"),
+        "client",
+        "Invalid store action.",
+        409,
+      );
+      const verify = enable && (pending || c.secret === "shared-v2");
+      const pin = verify ? await verifyStore(c) : null;
+      const updated =
+        await sql`update ixp.clients set active=${enable},revision=revision+1,connected=null,
+         secret=case when ${verify} then 'shared-v2' else secret end,
+         secret_tag=coalesce(${pin},secret_tag)
+         where id=${id} and revision=${c.revision} and active=${c.active} returning id`;
+      check(updated.length, "client", "Store changed. Refresh the list.", 409);
+      message = pending
+        ? "Store verified and approved. Payment permissions are unchanged."
+        : enable
+          ? "Store enabled."
+          : "Store disabled.";
+      id = "";
     } else if (action === "test") {
       const cfg = await settings();
       await testConnection(cfg);
@@ -85,7 +112,12 @@ export async function POST(r: Request) {
   return Response.redirect(
     site +
       "/admin/paddle?" +
-      new URLSearchParams({ tab, id, message, sig: tag(token + message) }),
+      new URLSearchParams({
+        tab,
+        id: tab === "orders" ? id : "",
+        message,
+        sig: tag(token + message),
+      }),
     303,
   );
 }

@@ -15,6 +15,12 @@ export function csrf(session: string) {
 export async function saveConfig(f: URLSearchParams) {
   const mode = f.get("mode") || "";
   allowMode(mode);
+  check(
+    mode === "sandbox",
+    "config",
+    "Live credentials are managed in Vercel Production.",
+    403,
+  );
   await sql.begin(async (q) => {
     const [old] = await q`select * from ixp.settings for update`;
     check(
@@ -45,7 +51,7 @@ export async function saveConfig(f: URLSearchParams) {
       /^[!-~]{20,512}$/.test(key) &&
         /^[!-~]{20,512}$/.test(webhook) &&
         /^(test|live)_[A-Za-z0-9_-]{10,250}$/.test(token) &&
-        token.startsWith(mode === "live" ? "live_" : "test_") &&
+        token.startsWith("test_") &&
         key !== token &&
         webhook !== token &&
         key !== webhook,
@@ -54,7 +60,7 @@ export async function saveConfig(f: URLSearchParams) {
     );
     if (key.startsWith("pdl_"))
       check(
-        key.startsWith(mode === "live" ? "pdl_live_" : "pdl_sdbx_"),
+        key.startsWith("pdl_sdbx_"),
         "config",
         "API key environment differs.",
       );

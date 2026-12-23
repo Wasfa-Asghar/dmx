@@ -172,6 +172,36 @@ export async function handle(r: Request, op: string) {
       cfg = await settings();
     if (op === "confirm") return json(await confirmed(c, d, cfg.mode));
     if (op === "health") {
+      if (c.secret === "shared-pending")
+        return json({
+          ok: true,
+          mode: cfg.mode,
+          approval: "pending",
+          payments_available: false,
+        });
+      if (
+        c.secret === "shared-v2" ||
+        (c.secret === "shared-v1" && d.installation)
+      ) {
+        if (!c.connected) {
+          await testConnection(cfg);
+          const updated =
+            await sql`update ixp.clients set connected=now() where id=${c.id} and active and revision=${c.revision} returning id`;
+          check(updated.length, "state", "Store changed.", 409);
+        }
+        const available =
+          cfg.mode === "sandbox" ||
+          (
+            await sql`select 1 from ixp.live_gate g join ixp.settings s using(singleton)
+          where s.tested_at is not null and (g.sales_open or (g.pilot_until>now() and g.pilot_client=${c.id}))`
+          ).length > 0;
+        return json({
+          ok: true,
+          mode: cfg.mode,
+          approval: "approved",
+          payments_available: available,
+        });
+      }
       await testConnection(cfg);
       await sql`update ixp.clients set connected=now() where id=${c.id} and revision=${c.revision}`;
       return json({ ok: true, mode: cfg.mode });

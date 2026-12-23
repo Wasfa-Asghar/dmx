@@ -1,8 +1,19 @@
+import { randomBytes } from "node:crypto";
 import { resolve4 } from "node:dns/promises";
 import { request } from "node:https";
 import { BlockList, isIPv4 } from "node:net";
 import { callback, signingKey } from "./protocol";
-import { unseal, validUrl, type Client, type Order, type Urls } from "./core";
+import {
+  check,
+  sign,
+  equal,
+  now,
+  unseal,
+  validUrl,
+  type Client,
+  type Order,
+  type Urls,
+} from "./core";
 const blocked = new BlockList();
 for (const cidr of [
   "0.0.0.0/8",
@@ -40,6 +51,59 @@ export function destinations(o: Order, c: Client) {
 export async function send(o: Order, c: Client): Promise<string> {
   try {
     const u = new URL(destinations(o, c).callback_url);
+    const { body, headers } = callback(o, signingKey(c));
+    return await postStore(u, body, headers, (data) =>
+      data?.ok === true ? "Delivered" : "Invalid acknowledgment",
+    );
+  } catch {
+    return "Delivery unavailable";
+  }
+}
+
+// Resolve and pin a public IPv4 address for both verification and delivery.
+// Only an authenticated administrator can trigger this check, never a health request.
+export async function verifyStore(c: Client) {
+  const key = signingKey(c);
+  const nonce = randomBytes(32).toString("hex"),
+    ts = String(now());
+  const body = JSON.stringify({ origin: c.origin, nonce });
+  const result = await postStore(
+    new URL(c.origin + "/?rest_route=/invoicex/v1/verify"),
+    body,
+    {
+      "Content-Type": "application/json",
+      "X-PRP-Time": ts,
+      "X-PRP-Signature": sign(key, ["verify", ts, body].join("\n")),
+    },
+    (data) => {
+      const pin = data?.pin;
+      return typeof pin === "string" &&
+        /^[0-9a-f]{64}$/.test(pin) &&
+        typeof data.signature === "string" &&
+        equal(
+          data.signature,
+          sign(key, ["verified", c.origin, nonce, pin].join("\n")),
+        )
+        ? pin
+        : "Invalid proof";
+    },
+  );
+  check(
+    /^[a-f0-9]{64}$/.test(result),
+    "verification",
+    "Could not verify the plugin at this website. Check HTTPS, the shared secret and the verify route, then try again.",
+    409,
+  );
+  return result;
+}
+
+async function postStore(
+  u: URL,
+  body: string,
+  headers: Record<string, string>,
+  accept: (data: Record<string, unknown>) => string,
+): Promise<string> {
+  try {
     const addresses = await Promise.race([
       resolve4(u.hostname),
       new Promise<string[]>((_, reject) => {
@@ -49,7 +113,6 @@ export async function send(o: Order, c: Client): Promise<string> {
     ]);
     if (!addresses.length || !addresses.every(routable))
       return "Blocked DNS destination";
-    const { body, headers } = callback(o, signingKey(c));
     // Connect to the verified address directly. SNI and certificate validation use the registered host.
     return await new Promise<string>((resolve, reject) => {
       const req = request(
@@ -85,10 +148,8 @@ export async function send(o: Order, c: Client): Promise<string> {
           });
           res.on("end", () => {
             try {
-              if (JSON.parse(s)?.ok === true) {
-                resolve("Delivered");
-                return;
-              }
+              resolve(accept(JSON.parse(s)));
+              return;
             } catch {}
             resolve("Invalid acknowledgment");
           });

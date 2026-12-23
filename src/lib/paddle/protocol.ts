@@ -21,15 +21,13 @@ export const currencies =
 // Store identity remains stable when the common secret is rotated.
 const sharedID = (origin: string) => "ixs_" + hash(origin).slice(0, 40);
 const callbackPath = "/?rest_route=/invoicex/v1/paid";
-const isShared = (c: Client) => c.secret === "shared-v1";
+const isShared = (c: Client) =>
+  ["shared-v1", "shared-v2", "shared-pending"].includes(c.secret);
 
 function scope(origin: string) {
   const key = process.env.PADDLE_REMOTE_SHARED_SECRET || "";
   const description = process.env.PADDLE_REMOTE_DESCRIPTION?.trim() || "";
   const category = process.env.PADDLE_REMOTE_TAX_CATEGORY || "";
-  const allowed = (process.env.PADDLE_REMOTE_ORIGINS || "")
-    .split(",")
-    .map((x) => x.trim());
   check(
     /^[a-f0-9]{64}$/.test(key) &&
       !/^0+$/.test(key) &&
@@ -44,7 +42,16 @@ function scope(origin: string) {
   check(
     typeof origin === "string" &&
       validUrl(origin + "/", origin) &&
-      allowed.includes(origin),
+      origin.length <= 260 &&
+      new URL(origin).origin === origin &&
+      new URL(origin).hostname
+        .split(".")
+        .every(
+          (l) => l.length <= 63 && !l.startsWith("-") && !l.endsWith("-"),
+        ) &&
+      !/\.(?:localhost|internal|invalid|test|onion|home|lan|arpa)$/.test(
+        origin,
+      ),
     "origin",
     "Unauthorized store.",
     403,
@@ -55,6 +62,17 @@ function scope(origin: string) {
 export function signingKey(c: Client) {
   if (!isShared(c)) return unseal<string>("client:" + c.id, c.secret);
   const config = scope(c.origin);
+  // Retain explicit origin restrictions for pre-approval shared clients only.
+  if (c.secret === "shared-v1")
+    check(
+      (process.env.PADDLE_REMOTE_ORIGINS || "")
+        .split(",")
+        .map((x) => x.trim())
+        .includes(c.origin),
+      "origin",
+      "Store no longer authorized.",
+      403,
+    );
   check(
     c.id === sharedID(c.origin) && c.callback === config.callback,
     "scope",
@@ -64,34 +82,52 @@ export function signingKey(c: Client) {
   return config.key;
 }
 
-// Persist only a non-secret marker and a store-specific tag. The existing
-// foreign keys and unique (client, client_order) constraint still apply.
-async function sharedStore(origin: string, route: string) {
+// Health is the only enrollment path. A repeated request never overwrites
+// a decision. New stores remain inactive until the admin verifies the site.
+async function sharedStore(
+  origin: string,
+  route: string,
+  installation: unknown,
+) {
   const id = sharedID(origin);
   const { category, description, callback } = scope(origin);
-  const [existing] = await sql<
-    Client[]
-  >`select * from ixp.clients where origin=${origin} and id<>${id} limit 1`;
-  check(
-    !existing,
-    "registered",
-    "Use the original integration for this store.",
-    409,
-  );
-  if (route !== "confirm") {
+  const hasProof =
+    typeof installation === "string" && /^[a-f0-9]{64}$/.test(installation);
+  if (route === "health" && hasProof) {
     await sql`insert into ixp.clients(id,name,origin,callback,category,descriptions,secret,secret_tag,active)
-      values(${id},${new URL(origin).hostname},${origin},${callback},${category},${JSON.stringify([description])}::jsonb,'shared-v1',${tag("store:" + origin)},true)
+      select ${id},${new URL(origin).hostname},${origin},${callback},${category},${JSON.stringify([description])}::jsonb,'shared-pending',${tag("store:" + origin)},false
+      where not exists(select 1 from ixp.clients where origin=${origin})
       on conflict(id) do nothing`;
   }
   const [c] = await sql<
-    Client[]
-  >`select * from ixp.clients where id=${id} and active`;
+    (Client & { secret_tag: string })[]
+  >`select * from ixp.clients where id=${id}`;
   check(
     c && isShared(c) && c.origin === origin && c.callback === callback,
     "origin",
-    "Unauthorized or disabled store.",
+    "Unknown store. Save the latest plugin settings first.",
     403,
   );
+  if (c.secret === "shared-pending") {
+    check(
+      route === "health" && hasProof && !c.active,
+      "pending",
+      "Store approval required.",
+      403,
+    );
+  } else {
+    check(c.active, "origin", "Store disabled.", 403);
+    signingKey(c);
+    if (c.secret === "shared-v2") {
+      // The independently verified store returned only a digest, never its proof.
+      check(
+        hasProof && equal(hash(installation), c.secret_tag),
+        "auth",
+        "Store verification failed.",
+        403,
+      );
+    }
+  }
   return { ...c, category, descriptions: [description] };
 }
 
@@ -152,7 +188,8 @@ export async function authenticate(r: Request, route: string, b: Buffer) {
         },
       ];
     }
-    c = await sharedStore(d.origin, route);
+    await limited("client:" + id, 120);
+    c = await sharedStore(d.origin, route, d.installation);
   } else {
     const [legacy] = await sql<
       Client[]
@@ -164,8 +201,8 @@ export async function authenticate(r: Request, route: string, b: Buffer) {
       403,
     );
     c = legacy;
+    await limited("client:" + id, 120);
   }
-  await limited("client:" + id, 120);
   const used =
     await sql`insert into ixp.nonces values(${id},${nonce},now()+interval '11 minutes') on conflict do nothing returning nonce`;
   check(used.length, "replay", "Duplicate request.", 409);

@@ -364,16 +364,17 @@ async function Detail({
 }
 async function Clients({ token }: { token: string }) {
   const list = await sql<
-    Client[]
-  >`select id,name,origin,callback,category,active,revision,connected from ixp.clients order by name`;
+    (Client & { pending: boolean })[]
+  >`select id,name,origin,callback,category,active,revision,connected,secret='shared-pending' as pending
+  from ixp.clients order by pending desc,name`;
   return (
     <>
       <section className={panel}>
         <h2>Authorized clients</h2>
         <p>
-          Approved websites appear automatically after their first signed
-          request. Use the payment server URL and the common shared secret in
-          WooCommerce.
+          Stores appear here when they save the shared secret. Approve only
+          recognized websites authorized to sell InvoiceX. Approval verifies the
+          installed plugin and leaves the payment lock unchanged.
         </p>
         <a href={path + "?tab=clients"}>Refresh list</a>
         {list.map((c) => (
@@ -386,18 +387,22 @@ async function Clients({ token }: { token: string }) {
               <span
                 className={
                   "rounded-full px-3 py-1 " +
-                  (!c.active
-                    ? "bg-slate-100"
-                    : c.connected
-                      ? "bg-teal-50 text-teal-900"
-                      : "bg-amber-50 text-amber-900")
+                  (c.pending
+                    ? "bg-amber-50 text-amber-900"
+                    : !c.active
+                      ? "bg-slate-100"
+                      : c.connected
+                        ? "bg-teal-50 text-teal-900"
+                        : "bg-amber-50 text-amber-900")
                 }
               >
-                {!c.active
-                  ? "Disabled"
-                  : c.connected
-                    ? "Connected"
-                    : "Awaiting health check"}
+                {c.pending
+                  ? "Pending approval"
+                  : !c.active
+                    ? "Disabled"
+                    : c.connected
+                      ? "Connected"
+                      : "Approved · Awaiting health check"}
               </span>
             </div>
             <dl className="my-4 grid gap-3 break-all sm:grid-cols-2">
@@ -419,7 +424,7 @@ async function Clients({ token }: { token: string }) {
               </div>
             </dl>
             <div className="flex flex-wrap items-center gap-5">
-              <Form token={token} action="toggle">
+              <Form token={token} action={c.pending ? "approve" : "toggle"}>
                 <input type="hidden" name="id" value={c.id} />
                 <input type="hidden" name="revision" value={c.revision} />
                 <input
@@ -427,7 +432,13 @@ async function Clients({ token }: { token: string }) {
                   name="active"
                   value={c.active ? "no" : "yes"}
                 />
-                <button>{c.active ? "Disable client" : "Enable client"}</button>
+                <button>
+                  {c.pending
+                    ? "Approve website"
+                    : c.active
+                      ? "Disable client"
+                      : "Enable client"}
+                </button>
               </Form>
               <Link href={path + "?client=" + c.id}>View orders</Link>
             </div>

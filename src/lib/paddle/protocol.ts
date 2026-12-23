@@ -1,5 +1,7 @@
 import {
   check,
+  tag,
+  tid,
   validUrl,
   hash,
   sign,
@@ -16,6 +18,83 @@ import {
 } from "./core";
 export const currencies =
   "USD GBP EUR CAD AUD NZD CHF SEK NOK DKK PLN SGD HKD".split(" ");
+// Store identity remains stable when the common secret is rotated.
+const sharedID = (origin: string) => "ixs_" + hash(origin).slice(0, 40);
+const callbackPath = "/?rest_route=/invoicex/v1/paid";
+const isShared = (c: Client) => c.secret === "shared-v1";
+
+function scope(origin: string) {
+  const key = process.env.PADDLE_REMOTE_SHARED_SECRET || "";
+  const description = process.env.PADDLE_REMOTE_DESCRIPTION?.trim() || "";
+  const category = process.env.PADDLE_REMOTE_TAX_CATEGORY || "";
+  const allowed = (process.env.PADDLE_REMOTE_ORIGINS || "")
+    .split(",")
+    .map((x) => x.trim());
+  check(
+    /^[a-f0-9]{64}$/.test(key) &&
+      !/^0+$/.test(key) &&
+      ["standard", "saas"].includes(category) &&
+      description &&
+      Buffer.byteLength(description) <= 2000 &&
+      !/[<>\x00-\x1f\x7f]/.test(description),
+    "config",
+    "Shared checkout is not configured.",
+    503,
+  );
+  check(
+    typeof origin === "string" &&
+      validUrl(origin + "/", origin) &&
+      allowed.includes(origin),
+    "origin",
+    "Unauthorized store.",
+    403,
+  );
+  return { key, category, description, callback: origin + callbackPath };
+}
+
+export function signingKey(c: Client) {
+  if (!isShared(c)) return unseal<string>("client:" + c.id, c.secret);
+  const config = scope(c.origin);
+  check(
+    c.id === sharedID(c.origin) && c.callback === config.callback,
+    "scope",
+    "Store configuration changed.",
+    403,
+  );
+  return config.key;
+}
+
+// Persist only a non-secret marker and a store-specific tag. The existing
+// foreign keys and unique (client, client_order) constraint still apply.
+async function sharedStore(origin: string, route: string) {
+  const id = sharedID(origin);
+  const { category, description, callback } = scope(origin);
+  const [existing] = await sql<
+    Client[]
+  >`select * from ixp.clients where origin=${origin} and id<>${id} limit 1`;
+  check(
+    !existing,
+    "registered",
+    "Use the original integration for this store.",
+    409,
+  );
+  if (route !== "confirm") {
+    await sql`insert into ixp.clients(id,name,origin,callback,category,descriptions,secret,secret_tag,active)
+      values(${id},${new URL(origin).hostname},${origin},${callback},${category},${JSON.stringify([description])}::jsonb,'shared-v1',${tag("store:" + origin)},true)
+      on conflict(id) do nothing`;
+  }
+  const [c] = await sql<
+    Client[]
+  >`select * from ixp.clients where id=${id} and active`;
+  check(
+    c && isShared(c) && c.origin === origin && c.callback === callback,
+    "origin",
+    "Unauthorized or disabled store.",
+    403,
+  );
+  return { ...c, category, descriptions: [description] };
+}
+
 export async function authenticate(r: Request, route: string, b: Buffer) {
   const h = (k: string) => r.headers.get("x-prp-" + k) || "";
   const id = h("client"),
@@ -32,32 +111,100 @@ export async function authenticate(r: Request, route: string, b: Buffer) {
     msg,
     403,
   );
-  const [c] = await sql<
-    Client[]
-  >`select * from ixp.clients where id=${id} and active`;
-  check(
-    c &&
-      equal(
-        sign(
-          unseal<string>("client:" + id, c.secret),
-          Buffer.concat([
-            Buffer.from([route, id, time, nonce, ""].join("\n")),
-            b,
-          ]),
-        ),
-        sig,
+  const d = decode(b);
+  const signed = (key: string) =>
+    equal(
+      sign(
+        key,
+        Buffer.concat([
+          Buffer.from([route, id, time, nonce, ""].join("\n")),
+          b,
+        ]),
       ),
-    "auth",
-    msg,
-    403,
-  );
+      sig,
+    );
+  let c: Client;
+  if (typeof d?.origin === "string" && id === sharedID(d.origin)) {
+    const cfg = scope(d.origin);
+    check(signed(cfg.key), "auth", msg, 403);
+    if (route === "order") {
+      check(
+        d.product === "InvoiceX" &&
+          d.items === undefined &&
+          Number.isInteger(d.quantity) &&
+          d.quantity >= 1 &&
+          d.quantity <= 10000,
+        "product",
+        "Only genuine InvoiceX orders are eligible.",
+      );
+      check(
+        d.callback_url === cfg.callback,
+        "callback",
+        "Unexpected callback URL.",
+        403,
+      );
+      d.items = [
+        {
+          name: d.product,
+          quantity: d.quantity,
+          amount: d.amount,
+          description: cfg.description,
+        },
+      ];
+    }
+    c = await sharedStore(d.origin, route);
+  } else {
+    const [legacy] = await sql<
+      Client[]
+    >`select * from ixp.clients where id=${id} and active`;
+    check(
+      legacy && !isShared(legacy) && signed(signingKey(legacy)),
+      "auth",
+      msg,
+      403,
+    );
+    c = legacy;
+  }
   await limited("client:" + id, 120);
   const used =
     await sql`insert into ixp.nonces values(${id},${nonce},now()+interval '11 minutes') on conflict do nothing returning nonce`;
   check(used.length, "replay", "Duplicate request.", 409);
-  const d = decode(b);
+
   check(d?.origin === c.origin, "origin", "Client origin mismatch.", 403);
   return { c, d };
+}
+// All stores know the same HMAC key. A store therefore independently
+// confirms a callback over HTTPS using its locally saved checkout identifiers.
+export async function confirmed(
+  c: Client,
+  d: Record<string, unknown>,
+  mode: string,
+) {
+  check(
+    isShared(c) &&
+      typeof d.transaction_id === "string" &&
+      tid.test(d.transaction_id),
+    "confirmation",
+    "Unknown payment.",
+    404,
+  );
+  const [o] = await sql<
+    Order[]
+  >`select client_order,id,amount,currency from ixp.orders
+    where client=${c.id} and txn=${d.transaction_id} and mode=${mode}
+    and state='completed' and verified is not null and paddle_status='completed'`;
+  check(
+    o &&
+      o.id === d.remote_order_id &&
+      o.client_order === d.order_id &&
+      o.currency === d.currency &&
+      o.amount === d.amount &&
+      d.status === "completed",
+    "confirmation",
+    "Payment has not been verified.",
+    409,
+  );
+  return { ok: true, verified: true };
 }
 export function verifyWebhook(header: string, b: Buffer, secret: string) {
   const parts = header.split(";").map((p) => p.trim().split("="));

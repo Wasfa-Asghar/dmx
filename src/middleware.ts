@@ -66,6 +66,22 @@ export default auth((request) => {
   const search = request.nextUrl.searchParams;
   const isAuthenticated = Boolean(request.auth);
 
+  // Leave payment and frame permissions unchanged on every other page.
+  if (process.env.PADDLE_REMOTE_ENABLED === "true") {
+    if (pathname === "/paddle-remote-pay" || pathname === "/paddle-remote-pay/") {
+      const response = applySecurityHeaders(NextResponse.next(), pathname);
+      response.headers.set("Content-Security-Policy",
+        buildContentSecurityPolicy().replace("script-src 'self'", "script-src 'self' https://cdn.paddle.com") +
+        "; frame-src https://*.paddle.com https://*.paddle.net");
+      response.headers.set("Permissions-Policy",
+        'camera=(), microphone=(), geolocation=(), payment=(self "https://*.paddle.com" "https://*.paddle.net")');
+      response.headers.set("Referrer-Policy", "no-referrer");
+      response.headers.set("X-Robots-Tag", "noindex, nofollow");
+      response.headers.set("Cache-Control", "private, no-store");
+      return response;
+    }
+  }
+
   // WooCommerce remote Mollie payment server (WP-plugin compatible query params).
   const isRemotePaymentRoot =
     pathname === "/" &&

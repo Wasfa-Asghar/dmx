@@ -136,18 +136,64 @@ export function unseal<T>(label: string, s: string): T {
     Buffer.concat([c.update(b.subarray(28)), c.final()]).toString("utf8"),
   );
 }
+export function production() {
+  return process.env.VERCEL_ENV === "production";
+}
 export function allowMode(mode: string) {
   check(
-    mode === "sandbox" ||
-      (mode === "live" && process.env.PADDLE_REMOTE_LIVE === "true"),
+    production()
+      ? mode === "live" && process.env.PADDLE_REMOTE_LIVE === "true"
+      : mode === "sandbox",
     "config",
     "Live payments are locked.",
     503,
   );
 }
+export function liveCredentials(): Credentials {
+  allowMode("live");
+  const key = process.env.PADDLE_LIVE_API_KEY || "",
+    token = process.env.PADDLE_LIVE_CLIENT_TOKEN || "",
+    webhook = process.env.PADDLE_LIVE_WEBHOOK_SECRET || "";
+  check(
+    /^pdl_live_apikey_[!-~]{12,480}$/.test(key) &&
+      /^live_[A-Za-z0-9_-]{10,250}$/.test(token) &&
+      /^[!-~]{20,512}$/.test(webhook) &&
+      webhook.startsWith("pdl_ntfset_") &&
+      webhook !== token,
+    "config",
+    "Check the three Paddle Live secrets in Vercel Production.",
+    503,
+  );
+  return { key, token, webhook };
+}
+export async function requireSale(
+  mode: string,
+  client: string,
+  order: string,
+  amount: number,
+  currency: string,
+) {
+  allowMode(mode);
+  if (mode !== "live") return;
+  const [gate] = await sql`select g.singleton from ixp.live_gate g
+    join ixp.settings s using(singleton)
+    join ixp.clients c on c.id=${client}
+    where s.mode='live' and s.tested_at is not null and c.active and c.connected is not null
+      and ((not g.sales_open and g.pilot_until > now() and g.pilot_client=c.id
+            and g.pilot_order=${order} and g.pilot_amount=${amount} and g.pilot_currency=${currency})
+        or (g.sales_open and exists (
+          select 1 from ixp.orders o where o.mode='live' and o.client=g.pilot_client
+          and o.client_order=g.pilot_order and o.amount=g.pilot_amount and o.currency=g.pilot_currency
+          and o.verified is not null and o.delivered is not null
+          and exists (select 1 from ixp.events e where e.mode='live' and e.txn=o.txn and e.kind='transaction.completed')
+        )))`;
+  check(gate, "locked", "Checkout is temporarily unavailable.", 503);
+}
 export async function settings(): Promise<Settings> {
   const [r] = await sql`select * from ixp.settings`;
   allowMode(r.mode);
+  if (r.mode === "live")
+    return { ...liveCredentials(), mode: r.mode, revision: r.revision };
   check(
     r.credentials,
     "config",

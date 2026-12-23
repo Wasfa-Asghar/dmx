@@ -111,6 +111,11 @@ export default async function AdminDashboardPage({
             </h1>
           </div>
           <div className="flex items-center gap-3 text-sm text-slate-600">
+            {process.env.PADDLE_REMOTE_ENABLED === "true" && session.role === "superadmin" && (
+              <Link href="/admin/paddle" className="font-medium text-teal-800 hover:underline">
+                Paddle Remote Payments
+              </Link>
+            )}
             <span>{session.email}</span>
             <AdminSignOutButton />
           </div>

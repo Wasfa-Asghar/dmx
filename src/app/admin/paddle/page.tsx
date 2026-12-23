@@ -3,6 +3,8 @@ import { redirect, notFound } from "next/navigation";
 import { getAdminSession } from "@/lib/admin-auth";
 import {
   enabled,
+  production,
+  liveCredentials,
   money,
   pay,
   webhook,
@@ -492,6 +494,15 @@ export default async function Dashboard({
   ) as Query;
   const [cfg] =
     await sql`select mode,revision,credentials is not null as configured,tested_at from ixp.settings`;
+  const live = production();
+  let configured = cfg.configured;
+  if (live) {
+    try {
+      configured = cfg.mode === "live" && Boolean(liveCredentials());
+    } catch {
+      configured = false;
+    }
+  }
   return (
     <main className="mx-auto max-w-7xl space-y-6 px-4 py-8 text-sm text-slate-800 [&_a]:font-medium [&_a]:text-teal-800 [&_a]:underline [&_button]:cursor-pointer [&_button]:rounded-lg [&_button]:bg-teal-800 [&_button]:px-4 [&_button]:py-2 [&_button]:font-medium [&_button]:text-white [&_h2]:mb-4 [&_h2]:text-lg [&_h2]:font-semibold [&_input:not([type=checkbox])]:block [&_input:not([type=checkbox])]:w-full [&_input]:rounded-md [&_input]:border [&_input]:border-slate-300 [&_input]:p-2 [&_select]:block [&_select]:rounded-md [&_select]:border [&_select]:border-slate-300 [&_select]:p-2 [&_textarea]:block [&_textarea]:w-full [&_textarea]:rounded-lg [&_textarea]:border [&_textarea]:border-slate-300 [&_textarea]:p-2">
       <Link href="/admin">← InvoiceX operations</Link>
@@ -520,41 +531,46 @@ export default async function Dashboard({
           <p>Default Payment Link · {pay}</p>
           <p>Webhook URL · {webhook}</p>
           <p>
-            {cfg.configured
-              ? "Credentials stored. Blank fields keep existing values in the same environment."
-              : "Credentials required."}{" "}
+            {live
+              ? configured
+                ? "Live credentials supplied by Vercel Production."
+                : "Check the Live configuration in Vercel Production."
+              : configured
+                ? "Credentials stored. Blank fields keep existing values in the same environment."
+                : "Credentials required."}{" "}
             Last successful test {when(cfg.tested_at)}
           </p>
-          <Form token={token} action="settings">
-            <input type="hidden" name="revision" value={cfg.revision} />
-            <label>
-              Environment
-              <select name="mode" defaultValue={cfg.mode}>
-                <option value="sandbox">Sandbox</option>
-                <option
-                  value="live"
-                  disabled={process.env.PADDLE_REMOTE_LIVE !== "true"}
-                >
-                  Live
-                </option>
-              </select>
-            </label>
+          {live ? (
             <p>
-              Switching requires three new credentials and disables stores until
-              reapproved.
+              API testing does not open checkout. Live orders require a separate
+              database approval and a successful store connection.
             </p>
-            {[
-              ["key", "API key"],
-              ["token", "Client-side token"],
-              ["webhook", "Webhook secret"],
-            ].map(([k, label]) => (
-              <label key={k}>
-                {label}
-                <input type="password" autoComplete="new-password" name={k} />
+          ) : (
+            <Form token={token} action="settings">
+              <input type="hidden" name="revision" value={cfg.revision} />
+              <label>
+                Environment
+                <select name="mode" defaultValue={cfg.mode}>
+                  <option value="sandbox">Sandbox</option>
+                  <option value="live" disabled>
+                    Live · Production only
+                  </option>
+                </select>
               </label>
-            ))}
-            <button>Save settings</button>
-          </Form>
+              <p>Use test credentials on isolated databases only.</p>
+              {[
+                ["key", "API key"],
+                ["token", "Client-side token"],
+                ["webhook", "Webhook secret"],
+              ].map(([k, label]) => (
+                <label key={k}>
+                  {label}
+                  <input type="password" autoComplete="new-password" name={k} />
+                </label>
+              ))}
+              <button>Save settings</button>
+            </Form>
+          )}
           <Form token={token} action="test">
             <button>Test API Connection</button>
           </Form>

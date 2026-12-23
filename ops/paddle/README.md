@@ -1,47 +1,59 @@
 # InvoiceX remote payments
 
-Disabled by default. Use a separate Sandbox database and a test WooCommerce store before enabling Live. Keep API keys, shared secrets, connection strings and webhook secrets out of Git, tickets and logs.
+Native Next.js App Router handlers for Paddle Billing and the v1.0.1 remote payment protocol. The existing login, invoice and Mollie schemas are unchanged. Only a superadmin can manage clients or request verification.
 
-## Install on an isolated environment
+## Deployment boundaries
 
-1. Back up the database. Inspect it with `psql -X -v ON_ERROR_STOP=1 -f ops/paddle/preflight.sql` using your protected PostgreSQL connection. Confirm the expected admin tables and that schema ixp is absent.
-2. Run `psql -X -v ON_ERROR_STOP=1 -f ops/paddle/001.sql` once. This transactional migration is separate from the Drizzle journal. Grant the app role access to the ixp schema, its tables and sequences if using a separate migration role.
-3. Use the host's secret manager to set the following server variables. Never prefix them with NEXT_PUBLIC_.
+Use a dedicated schema-only Neon branch and a separate database role for Preview. Scope every production connection variable to Production. Never put Live secrets in Preview or local development. A change to environment variables requires a new deployment. Avoid older Preview deployment URLs that may predate isolation.
 
-| Variable | Value |
+1. Check the target branch and database in Neon. Confirm a recoverable production snapshot before any migration. Run `ops/paddle/preflight.sql` read-only and check the admin tables and absence of ixp.
+2. Obtain production release approval before modifying Production. Run `ops/paddle/001.sql` once on a new database. Run `ops/paddle/002-live.sql` immediately afterwards on Production only. Use the Neon SQL Editor on the selected branch or psql -X -v ON_ERROR_STOP=1 with a protected direct connection. Stop on any error. Both scripts are transactional, outside the Drizzle journal. The second requires an empty installation. Never run it on Preview.
+3. Check that there are nine ixp tables in Production, a single settings row with mode live and NULL credentials, one live_gate row with sales_open false and no pilot, two order triggers, and zero orders. Check the application role has schema usage, table and sequence access. Prefer a separate owner, grant the runtime role SELECT only on live_gate. Compare public schema checks to preflight.
+4. Set the variables below in Vercel. Protect secrets with Secret or Sensitive visibility. Do not use NEXT_PUBLIC_ or paste credentials into chat, Git, logs or tickets. Do not redeploy until approved.
+5. Deploy the reviewed commit with the gate closed. Confirm the original dashboard, invoicing, authentication and Mollie flows. Require HTTPS, trustworthy proxy headers, synchronized clocks and no caching or body rewriting on signed routes. Redact query strings and sensitive headers in logs.
+
+| Variable | Purpose |
 | --- | --- |
-| DATABASE_URL | Existing application database for the chosen environment. |
-| PADDLE_REMOTE_KEY | Generate once with `openssl rand -base64 32`. Back up separately. Replacing this key without re-encryption makes stored credentials and URLs unreadable. |
-| CRON_SECRET | At least 32 random characters. Retain a suitable existing scheduler secret or generate separately with `openssl rand -hex 32`. Coordinate any change with other jobs. |
-| PADDLE_REMOTE_ENABLED | Set true at build and runtime only after migration. Rebuild after changing this flag. |
-| PADDLE_REMOTE_LIVE | Keep false until full acceptance. Enabling this flag only unlocks the Live selector. |
+| DATABASE_URL | Existing Production connection. Preview must use its own branch. |
+| PADDLE_REMOTE_KEY | Generate once with openssl rand -base64 32 and store a separate protected copy. Required for store secrets and return URLs. Replacing this without re-encryption makes existing records unreadable. |
+| PADDLE_LIVE_API_KEY | Live API key with transaction.read, transaction.write and checkout_settings.read. |
+| PADDLE_LIVE_CLIENT_TOKEN | Live client-side token. Only this credential is sent to Paddle.js for an authorized checkout. |
+| PADDLE_LIVE_WEBHOOK_SECRET | Secret for the exact Live notification destination below. |
+| PADDLE_REMOTE_ENABLED | true at build and runtime after migration to enable routes, navigation and rewrites. |
+| PADDLE_REMOTE_LIVE | true in Vercel Production only. The server also checks VERCEL_ENV and the database mode. |
+| CRON_SECRET | Existing protected scheduler secret of at least 32 characters. Coordinate changes with all other scheduled jobs. |
 
-4. Run the existing typecheck, tests and production build. Require HTTPS, trustworthy proxy headers and synchronized clocks. Disable caching and body transformations for checkout, signed requests and webhooks. Strip sensitive headers and query strings from logs.
-5. Schedule an HTTPS GET every minute to `/api/cron/paddle` with `Authorization: Bearer <CRON_SECRET>` using secure scheduler injection. Allow 60 seconds. Check jobs and failed callback attempts regularly.
+## Verify before accepting payments
 
-## Configure Sandbox
+- Open Admin → Paddle Remote Payments → Paddle settings. Test API Connection reads https://api.paddle.com/settings/checkout-url and checks the default link. No transactions are created. Retest after changing credentials. The Production dashboard cannot write Paddle credentials.
+- Confirm the Live destination subscribes to transaction.completed, transaction.payment_failed, transaction.canceled, adjustment.created and adjustment.updated. Check delivery and raw-body signature validation. Signed events are persisted before acknowledgment. Fulfillment also requires an independent transaction lookup and exact amount, currency, reference, price, product, quantity and status checks.
+- In Authorized clients, register each approved store with its own ID, HTTPS origin without trailing slash, exact callback URL, approved tax category and exact genuine InvoiceX descriptions, one per line. Use a fresh random secret per store, generated for example with openssl rand -hex 32. Supply the same ID and secret to the client. Activate and test signed health. Rotate in coordination with the store. Changing client settings requires another health check.
+- Signed webhooks start reconciliation after the HTTP acknowledgment. vercel.json schedules a daily recovery run in the 02:00 UTC hour for the Hobby plan. For prompt retries after downtime, schedule an additional external HTTPS GET /api/cron/paddle every minute with Authorization Bearer followed by a space and CRON_SECRET, injected securely. Allow 60 seconds and monitor delivery attempts, leases, delays and manual reviews. Verify the scheduler is actually running before any approved pilot. This repository does not provision an external scheduler.
+- Obtain separate explicit approval for a single real order with store, order ID, currency and total. Only then may a database owner set pilot_client, pilot_order, pilot_amount (integer minor units), pilot_currency and a short pilot_until deadline together in ixp.live_gate. Keep sales_open false. New orders require successful API and store tests. Expiry blocks reopening the InvoiceX checkout and does not cancel a transaction already created at Paddle.
+- Verify the approved checkout on mobile and desktop, close and resume, signed completion event, transaction lookup, client acknowledgment, WooCommerce fulfillment exactly once and the final redirect. Inspect totals including tax, status history, invoice number, adjustments and database integrity. Never authorize a second charge as a retry. Obtain release approval before changing sales_open to true. The original pilot evidence must remain present and verified with a delivered callback and signed completion event. The application has no button to unlock sales or mark an order paid.
 
-Sign in to InvoiceX as a superadmin. Open **Admin → Paddle Remote Payments → Paddle settings**.
+## Endpoints and contracts
 
-- In Paddle Sandbox under **My account → Settings → Authentication**, choose an API key with only `transaction.read`, `transaction.write` and `checkout_settings.read`. Use a separate client-side token beginning with `test_`.
-- In **Events → Notifications**, open the URL destination and copy its Secret key. Select transaction.completed, transaction.payment_failed, transaction.canceled, adjustment.created and adjustment.updated.
-- Match the payment link and webhook below. Save all three credentials and click **Test API Connection**. The test checks the API key and default link, not a charge or webhook delivery.
+| Method | URL | Result |
+| --- | --- | --- |
+| POST | https://invoicex.store/?rest_route=/paddle-remote/v1/health | Signed JSON with origin. Returns ok and mode. |
+| POST | https://invoicex.store/?rest_route=/paddle-remote/v1/order | Returns remote_order_id, transaction_id and checkout_url. |
+| POST | https://invoicex.store/wp-json/paddle-remote/v1/webhook | Raw JSON with Paddle-Signature. Duplicate event IDs are idempotent. |
+| GET | https://invoicex.store/paddle-remote-pay/ | Default payment link. Paddle supplies _ptxn. |
+| GET | /api/paddle/return | _ptxn with poll=1 or cancel=1. Success only after verified delivery. |
+| POST | /api/paddle/admin | Superadmin actions with session, origin and CSRF verification. |
 
-| Purpose | URL |
-| --- | --- |
-| Default payment link | https://invoicex.store/paddle-remote-pay/ |
-| Webhook | https://invoicex.store/wp-json/paddle-remote/v1/webhook |
-| Client health POST | https://invoicex.store/?rest_route=/paddle-remote/v1/health |
-| Client order POST | https://invoicex.store/?rest_route=/paddle-remote/v1/order |
+Use X-PRP-Client, X-PRP-Time (Unix seconds), X-PRP-Nonce (32 alphanumeric characters) and X-PRP-Signature (hex HMAC-SHA256). Sign the operation, client ID, timestamp, nonce and raw JSON joined with newlines. Renew nonce and timestamp on retries. Order bodies contain origin, decimal string order_id, integer amount, currency, callback_url, return_url, cancel_url and items with name, description, quantity and amount. Use tax-inclusive final line totals after store discounts. Only the two-decimal currencies listed in src/lib/paddle/protocol.ts are accepted.
 
-The canonical origin is pinned in `src/lib/paddle/core.ts`. For staging, use a matching HTTPS test origin there, in the Sandbox configuration and in the browser test. A preview URL alone will not change this origin.
+The callback is an HTTPS POST to the registered URL. It signs callback, client ID, timestamp and raw body joined by newlines with the same secret. JSON contains order_id, remote_order_id, transaction_id, amount, currency and status completed. The client must check totals, deduplicate fulfillment, and return HTTP 200 with {"ok":true} for both initial and repeated valid deliveries. Never fulfill from the browser event.
 
-In **Authorized clients**, register each approved store with its own ID, HTTPS origin without trailing slash, exact callback URL, approved tax category and exact InvoiceX descriptions, one per line. Use a new random secret per store, for example `openssl rand -hex 32`. Configure the same ID and secret in the WooCommerce client, activate and test health. Coordinate secret rotation with the store. The sender uses the original protocol and the receiver must acknowledge repeat deliveries without fulfilling twice.
+## Tests and rollback
 
-## Test and roll back
+Use a fresh disposable local database called ix_test for **each** run. Do not use hosted credentials. Both suites use simulated responses.
 
-Run `node --import tsx ops/paddle/integration.ts` only with DATABASE_URL pointing to a clean disposable local database named ix_test. This suite uses simulated Paddle and client responses. Run the opt-in browser test with a pending Sandbox transaction URL in IX_SANDBOX_CHECKOUT_URL using `npx playwright test e2e/paddle-remote.spec.ts`. Keep traces and reports private.
+```sh
+node --import tsx ops/paddle/integration.ts
+node --import tsx ops/paddle/integration.ts --live-fixture
+```
 
-Verify successful and failed payments, close and resume, duplicate requests, tax-inclusive totals, store acknowledgment, signed webhooks, adjustment holds and real WooCommerce idempotency. Confirm the original dashboard, invoice flows and Mollie still work. Do not enable Live until these tests pass.
-
-For rollback, stop new orders at each store, drain or reconcile pending transactions, preserve missed webhooks for replay and pause the worker. Redeploy the previous release or disable the feature and rebuild. Retain ixp and its encryption key. Never delete or re-create an uncertain payment to force a retry.
+Keep customer sales closed if any validation is missing. To roll back, close sales and clear all pilot fields together, stop store submissions and reconcile open transactions. Preserve missed webhooks for replay. Pause the worker once pending deliveries are accounted for. Redeploy the previous application or disable the feature and rebuild. Retain ixp and the encryption key. Restore a snapshot only into a separate recovery branch first and reconcile later writes before any cutover. Never overwrite customer data to undo a code release.

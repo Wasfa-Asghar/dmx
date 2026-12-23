@@ -10,6 +10,7 @@ import {
   type Order,
   type Client,
 } from "../../src/lib/paddle/core";
+import { lookup } from "../../src/lib/paddle/checkout";
 import { handle } from "../../src/lib/paddle/routes";
 import { saveClient, saveConfig } from "../../src/lib/paddle/admin";
 import { run } from "../../src/lib/paddle/worker";
@@ -49,12 +50,16 @@ const txs = new Map<string, Transaction>();
 let creates = 0,
   timeout = false,
   ev = 0;
-function mock() {
+function mock(live = false) {
   globalThis.fetch = async (url, init) => {
-    assert(String(url).startsWith("https://sandbox-api.paddle.com/"));
+    assert(
+      String(url).startsWith(
+        live ? "https://api.paddle.com/" : "https://sandbox-api.paddle.com/",
+      ),
+    );
     assert.equal(
       new Headers(init?.headers).get("authorization"),
-      "Bearer " + key,
+      "Bearer " + (live ? "pdl_live_apikey_" : "") + key,
     );
     if (String(url).endsWith("checkout-url"))
       return Response.json({ data: { default_url: pay } });
@@ -187,6 +192,8 @@ async function main() {
   const one = postgres(db.href, { max: 1 });
   try {
     await one.file("ops/paddle/001.sql");
+    if (process.argv.includes("--live-fixture"))
+      await one.file("ops/paddle/002-live.sql");
   } finally {
     await one.end();
   }
@@ -197,7 +204,7 @@ async function main() {
     webhook,
     token,
   });
-  await saveConfig(f);
+  if (!process.argv.includes("--live-fixture")) await saveConfig(f);
   f.set("mode", "live");
   await assert.rejects(saveConfig(f), /locked/);
   const client = (id: string, s: string) =>
@@ -217,6 +224,77 @@ async function main() {
   await saveClient(client("a", secret));
   await saveClient(client("b", second));
   await assert.rejects(saveClient(client("c", secret)));
+  if (process.argv.includes("--live-fixture")) {
+    // Match the Live HTTP contract with a fake transport. No external requests.
+    const liveKey = "pdl_live_apikey_" + key,
+      liveHook = "pdl_ntfset_" + webhook;
+    Object.assign(process.env, {
+      VERCEL_ENV: "preview",
+      PADDLE_REMOTE_LIVE: "true",
+      PADDLE_LIVE_API_KEY: liveKey,
+      PADDLE_LIVE_CLIENT_TOKEN: "live_" + gen(),
+      PADDLE_LIVE_WEBHOOK_SECRET: liveHook,
+    });
+    mock(true);
+    assert.equal((await post({ origin }, "health")).status, 503);
+    process.env.VERCEL_ENV = "production";
+    await assert.rejects(saveConfig(f), /Vercel/);
+    delete process.env.PADDLE_LIVE_API_KEY;
+    assert.equal((await post({ origin }, "health")).status, 503);
+    process.env.PADDLE_LIVE_API_KEY = liveKey;
+    assert.equal((await ok(post({ origin }, "health"))).mode, "live");
+    assert.equal((await post()).status, 503);
+    assert.equal(creates, 0);
+    assert.deepEqual(
+      await sql`select id from ixp.orders`.then((r) => Array.from(r)),
+      [],
+    );
+    await sql`update ixp.live_gate set pilot_client='a',pilot_order=${order.order_id},pilot_amount=1001,pilot_currency='USD',pilot_until=now()+interval '5 minutes'`;
+    assert.equal((await post()).status, 503);
+    await sql`update ixp.settings set tested_at=now()`;
+    assert.equal((await post({ ...order, currency: "EUR" })).status, 503);
+    assert.equal((await post({ ...order, order_id: "33" })).status, 503);
+    await ok(post({ origin }, "health", "b", second));
+    assert.equal((await post(order, "order", "b", second)).status, 503);
+    const result = await ok(post());
+    const t = result.transaction_id;
+    assert.equal((await ok(post())).transaction_id, t);
+    assert.equal(creates, 1);
+    assert.equal((await lookup(t))?.o.state, "pending");
+    await sql`update ixp.live_gate set pilot_until=now()-interval '1 minute'`;
+    await assert.rejects(lookup(t), /unavailable/);
+    await sql`update ixp.live_gate set sales_open=true`;
+    assert.equal((await post({ ...order, order_id: "33" })).status, 503);
+    complete(t);
+    assert.equal((await hook(t)).status, 403);
+    await ok(hook(t, undefined, 101, liveHook));
+    let delivered = 0;
+    await run(async (o, c) => {
+      assert.equal(c.id, "a");
+      const packet = callback(o, secret);
+      assert.equal(
+        packet.headers["X-PRP-Signature"],
+        hmac(
+          secret,
+          "callback\na\n" + packet.headers["X-PRP-Time"] + "\n" + packet.body,
+        ),
+      );
+      delivered++;
+      return "Delivered";
+    });
+    assert.equal(delivered, 1);
+    assert((await get(t)).delivered);
+    await ok(post({ ...order, order_id: "33" }));
+    assert.equal(creates, 2);
+    assert.equal(
+      (await sql`select credentials from ixp.settings`)[0].credentials,
+      null,
+    );
+    console.log(
+      "PASS simulated Live host, Production isolation, closed gate, exact pilot, signed webhook, callback and release checks",
+    );
+    return;
+  }
   const [{ credentials }] = await sql`select credentials from ixp.settings`;
   assert(!credentials.includes(key));
   assert(
